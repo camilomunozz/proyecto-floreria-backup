@@ -78,12 +78,60 @@
         elIva.textContent = formatoCLP.format(iva);
         elTotal.textContent = formatoCLP.format(total);
     }
+    function mostrarSpinnerBot() {
+        const fila = document.createElement('div');
+        fila.className = 'd-flex flex-column mb-3';
+        fila.id = 'spinner-bot-fila';
+
+        const burbuja = document.createElement('div');
+        burbuja.className = 'msg-bot d-flex align-items-center gap-2';
+        burbuja.innerHTML = `
+        <div class="spinner-border spinner-border-sm text-success" role="status" aria-hidden="true"></div>
+        <span>Consultando precios y preparando cotización...</span>
+    `;
+
+        fila.appendChild(burbuja);
+        chatBox.appendChild(fila);
+        chatBox.scrollTop = chatBox.scrollHeight;
+        return fila;
+    }
+
+    function quitarSpinnerBot(filaSpinner) {
+        if (filaSpinner && filaSpinner.parentNode) {
+            filaSpinner.parentNode.removeChild(filaSpinner);
+        }
+    }
+
+
+
 
     function agregarMensaje(remitente, texto) {
         const div = document.createElement('div');
-        div.className = 'mb-3 p-2 rounded border-bottom';
-        const textoEscapado = escaparHTML(texto).replace(/\n/g, '<br>');
-        div.innerHTML = `<strong>${escaparHTML(remitente)}:</strong><br>${textoEscapado}`;
+        const esUsuario = remitente.toLowerCase().includes('tú') || remitente.toLowerCase().includes('usuario');
+
+        div.className = esUsuario
+            ? 'msg-usuario mb-3'
+            : 'msg-bot mb-3';
+
+        const remitenteSeguro = escaparHTML(remitente);
+
+        if (esUsuario) {
+            const textoPlano = escaparHTML(texto).replace(/\n/g, '<br>');
+            div.innerHTML = `<div class="small fw-semibold mb-1 opacity-75">${remitenteSeguro}</div><div>${textoPlano}</div>`;
+        } else {
+            // Escapamos caracteres HTML peligrosos antes de parsear el Markdown
+            const textoSeguro = escaparHTML(texto);
+            let cuerpoHtml = typeof marked !== 'undefined'
+                ? marked.parse(textoSeguro, { breaks: true })
+                : textoSeguro.replace(/\n/g, '<br>');
+
+            cuerpoHtml = cuerpoHtml
+                .replace(/<table>/g, '<div class="table-responsive"><table class="table table-sm mb-0">')
+                .replace(/<\/table>/g, '</table></div>');
+
+            div.innerHTML = `<div class="small fw-bold text-success mb-1">${remitenteSeguro}</div>${cuerpoHtml}`;
+        }
+
         chatBox.appendChild(div);
         chatBox.scrollTop = chatBox.scrollHeight;
     }
@@ -95,8 +143,13 @@
         agregarMensaje('Tú', texto);
         input.value = '';
         btn.disabled = true;
+        input.disabled = true;
+
+        let filaSpinner = null;
 
         try {
+            filaSpinner = mostrarSpinnerBot();
+
             const res = await fetch(urlEnviar, {
                 method: 'POST',
                 headers: {
@@ -120,8 +173,21 @@
         } catch (e) {
             agregarMensaje('Error', 'No se pudo conectar con el servidor.');
         } finally {
+            quitarSpinnerBot(filaSpinner);
             btn.disabled = false;
+            input.disabled = false;
+            input.focus();
         }
+    }
+    function restaurarBienvenidaChat() {
+        chatBox.innerHTML = `
+        <div class="d-flex flex-column mb-3">
+            <div class="msg-bot">
+                <div class="small fw-bold text-success mb-1">Asistente</div>
+                <div>Pregunta por precios de flores en Chile y pide agregar ítems a tu cotización.</div>
+            </div>
+        </div>
+    `;
     }
 
     async function limpiarSesionChat() {
@@ -147,6 +213,8 @@
             agregarMensaje('Error', 'No se pudo conectar con el servidor al limpiar.');
         } finally {
             btnLimpiar.disabled = false;
+            chatBox.innerHTML = '';
+            restaurarBienvenidaChat();
         }
     }
 
@@ -157,4 +225,29 @@
         if (e.key === 'Enter') enviarMensaje();
     });
     btnLimpiar.addEventListener('click', limpiarSesionChat);
+
+
+
+    const botonesSugerencia = document.querySelectorAll('.btn-sugerencia');
+
+    function setEstadoSugerencias(disabled) {
+        botonesSugerencia.forEach((btnSug) => {
+            btnSug.disabled = disabled;
+        });
+    }
+
+    botonesSugerencia.forEach((btnSug) => {
+        btnSug.addEventListener('click', async () => {
+            const promptTexto = btnSug.dataset.prompt || btnSug.textContent.trim();
+            if (!promptTexto || btn.disabled) return;
+
+            input.value = promptTexto;
+            setEstadoSugerencias(true);
+            try {
+                await enviarMensaje();
+            } finally {
+                setEstadoSugerencias(false);
+            }
+        });
+    });
 })();

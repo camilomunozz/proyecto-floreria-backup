@@ -1,20 +1,17 @@
 /* ==========================================================================
    Panel de ventas · Florería
    Ubicación: tienda/static/CSS/panel_admin/panel.css
-
-   Tipografía: Poppins (se carga desde Google Fonts en panel.html).
-   Interfaz sobria: textos negros y superficies neutras. Los colores de los
-   gráficos viven en el script de panel.html (uno distinto por gráfico).
    ========================================================================== */
 
 .panel-ventas {
-    /* Tipografía */
     --fuente-titulo: "Poppins", "Segoe UI", Tahoma, sans-serif;
     --fuente-cuerpo: "Poppins", "Segoe UI", Tahoma, sans-serif;
 
-    /* Interfaz sobria: texto negro y superficies neutras */
     --principal: #2563eb;
     --principal-suave: rgba(37, 99, 235, 0.15);
+    --superficie: #ffffff;
+    --superficie-chip-activo: #111111;
+    --texto-contraste: #ffffff;
     --oscuro: #111111;
     --acento: #f59e0b;
     --suave: #f6f7f9;
@@ -23,16 +20,60 @@
     --aviso-fondo: #fffbeb;
     --aviso-borde: #fde68a;
 
-    /* Texto y semáforo */
     --texto: #1f2937;
     --apagado: #4b5563;
     --subida: #15803d;
     --bajada: #b91c1c;
 
+    /* Variables para Chart.js */
+    --chart-texto: #1f2937;
+    --chart-grid: rgba(15, 23, 42, 0.08);
+    --chart-borde-dona: #ffffff;
+
     max-width: 1400px;
     margin-inline: auto;
     color: var(--texto);
     font-family: var(--fuente-cuerpo);
+}
+
+/* Modo oscuro: cubre atributos y clases habituales en ancestros o en .panel-ventas */
+:is(
+    [data-bg="dark"],
+    [data-theme="dark"],
+    [data-bs-theme="dark"],
+    [data-mode="dark"],
+    .dark,
+    .dark-mode,
+    .theme-dark
+) .panel-ventas,
+.panel-ventas:is(
+    [data-bg="dark"],
+    [data-theme="dark"],
+    [data-bs-theme="dark"],
+    [data-mode="dark"],
+    .dark,
+    .dark-mode,
+    .theme-dark
+) {
+    --superficie: #16181d;
+    --superficie-chip-activo: #3b82f6;
+    --texto-contraste: #ffffff;
+    --oscuro: #f3f4f6;
+    --acento: #d97706;
+    --suave: #1f232b;
+    --linea: #2a2f3a;
+    --borde: #374151;
+    --aviso-fondo: #292211;
+    --aviso-borde: #785512;
+
+    --texto: #e5e7eb;
+    --apagado: #9ca3af;
+    --subida: #4ade80;
+    --bajada: #f87171;
+
+    --chart-texto: #e5e7eb;
+    --chart-grid: rgba(255, 255, 255, 0.1);
+    --chart-borde-dona: #16181d;
 }
 
 /* ---------- Encabezado y filtros ---------- */
@@ -46,6 +87,13 @@
     margin-bottom: 1rem;
 }
 
+.panel-ventas .acciones-panel {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem;
+}
+
 .panel-ventas h1 {
     margin: 0;
     font-family: var(--fuente-titulo);
@@ -55,12 +103,11 @@
     color: var(--oscuro);
 }
 
-/* Selector de periodo: un solo control con segmentos */
 .panel-ventas .filtros {
     display: inline-flex;
     max-width: 100%;
     overflow-x: auto;
-    background: #fff;
+    background: var(--superficie);
     border: 1px solid var(--borde);
     border-radius: 8px;
 }
@@ -87,8 +134,8 @@
 
 .panel-ventas .chip.on,
 .panel-ventas .chip.on:hover {
-    background: var(--oscuro);
-    color: #fff;
+    background: var(--superficie-chip-activo);
+    color: var(--texto-contraste);
 }
 
 /* Rango personalizado */
@@ -107,7 +154,7 @@
     padding: 0.35rem 0.55rem;
     font: inherit;
     color: var(--texto);
-    background: #fff;
+    background: var(--superficie);
     border: 1px solid var(--borde);
     border-radius: 6px;
 }
@@ -115,15 +162,15 @@
 .panel-ventas form.rango button {
     padding: 0.4rem 0.95rem;
     font: inherit;
-    color: #fff;
-    background: var(--oscuro);
+    color: var(--texto-contraste);
+    background: var(--superficie-chip-activo);
     border: 0;
     border-radius: 6px;
     cursor: pointer;
 }
 
 .panel-ventas form.rango button:hover {
-    background: color-mix(in srgb, var(--oscuro) 85%, #000);
+    background: color-mix(in srgb, var(--superficie-chip-activo) 85%, #000);
 }
 
 .panel-ventas .fecha-info {
@@ -155,7 +202,7 @@
     display: block;
     min-width: 0;
     padding: 1rem 1.1rem;
-    background: #fff;
+    background: var(--superficie);
     border: 1px solid var(--linea);
     border-radius: 6px;
     box-shadow: none;
@@ -174,7 +221,7 @@
 .panel-ventas .kpis {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-    gap: 1px;                       /* el fondo asoma como divisor */
+    gap: 1px;
     margin-bottom: 1rem;
     background: var(--linea);
     border: 1px solid var(--linea);
@@ -212,7 +259,6 @@
     color: var(--apagado);
 }
 
-/* Variación: color + flecha, para no depender solo del color */
 .panel-ventas .kpi small.up {
     color: var(--subida);
 }
@@ -257,147 +303,69 @@
     max-width: 100%;
 }
 
-/* ---------- Tablas ---------- */
+/* ---------- Botón PDF ---------- */
 
-.panel-ventas .tabla-scroll {
-    overflow-x: auto;
-}
-
-.panel-ventas table {
-    width: 100%;
-    border-collapse: collapse;
-    font-family: var(--fuente-cuerpo);
-    font-variant-numeric: tabular-nums;
-}
-
-.panel-ventas th {
-    padding: 0.5rem 0.6rem;
-    font-size: 0.82rem;
-    font-weight: 600;
-    text-align: left;
-    white-space: nowrap;
-    color: var(--oscuro);
-    border-bottom: 2px solid var(--borde);
-}
-
-.panel-ventas td {
-    padding: 0.5rem 0.6rem;
-    font-size: 0.92rem;
-    border-bottom: 1px solid var(--linea);
-}
-
-.panel-ventas tr:last-child td {
-    border-bottom: 0;
-}
-
-.panel-ventas .centrado {
-    min-width: 5.5rem;
-    text-align: center;
-}
-
-.panel-ventas td.centrado {
-    font-weight: 600;
-}
-
-/* Matriz categoría x ocasión: la primera columna queda fija al desplazar */
-.panel-ventas .ancho.tabla-scroll th:first-child,
-.panel-ventas .ancho.tabla-scroll td:first-child {
-    position: sticky;
-    left: 0;
-    z-index: 1;
-    background: #fff;
-    border-right: 1px solid var(--linea);
-}
-
-/* Matriz categoría x ocasión: 5 niveles de intensidad, derivados de la paleta */
-.panel-ventas .calor-0 { background: transparent; }
-.panel-ventas .calor-1 { background: color-mix(in srgb, var(--principal) 10%, #fff); }
-.panel-ventas .calor-2 { background: color-mix(in srgb, var(--principal) 24%, #fff); }
-.panel-ventas .calor-3 { background: color-mix(in srgb, var(--principal) 45%, #fff); }
-.panel-ventas .calor-4 { background: var(--principal); color: #fff; }
-.panel-ventas .calor-5 { background: #1e3a8a; color: #fff; }
-
-/* ---------- Teclado y movimiento ---------- */
-
-.panel-ventas a:focus-visible,
-.panel-ventas button:focus-visible,
-.panel-ventas input:focus-visible,
-.panel-ventas select:focus-visible {
-    outline: 2px solid var(--oscuro);
-    outline-offset: 2px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-    .panel-ventas .chip {
-        transition: none;
-    }
-}
-
-/* ---------- Pantallas pequeñas ---------- */
-
-@media (max-width: 576px) {
-    .panel-ventas h1 {
-        font-size: 1.3rem;
-    }
-
-    .panel-ventas .kpi b {
-        font-size: 1.3rem;
-    }
-
-    .panel-ventas .chart {
-        height: 240px;
-    }
-
-    .panel-ventas .ancho .chart {
-        height: 280px;
-    }
-
-    .panel-ventas .fecha-info {
-        width: 100%;
-        margin-left: 0;
-    }
-
-    .panel-ventas .filtro-ocasion select {
-        width: 100%;
-        min-width: 0;
-    }
-}
-
-/* ---------- Impresión / PDF ---------- */
-
-@media print {
-    .panel-ventas .filtros,
-    .panel-ventas form.rango,
-    .panel-ventas .filtro-ocasion {
-        display: none;
-    }
-
-    .panel-ventas .card,
-    .panel-ventas .kpis {
-        break-inside: avoid;
-    }
-
-    .panel-ventas .grid {
-        display: block;
-    }
-
-    .panel-ventas .grid > .card {
-        margin-bottom: 1rem;
-    }
-}
-
-.btn-pdf {
+.panel-ventas .btn-pdf {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 8px;
-    padding: 10px 16px;
-    background-color: #000000;
+    padding: 0.45rem 0.95rem;
+    background-color: #dc2626;
     color: #ffffff;
     text-decoration: none;
     border-radius: 8px;
     font-weight: 600;
-    font-size: 14px;
+    font-size: 0.88rem;
+    white-space: nowrap;
     transition: background-color 0.2s ease;
 }
 
+.panel-ventas .btn-pdf:hover {
+    background-color: #b91c1c;
+    color: #ffffff;
+}
+
+:is(
+    [data-bg="dark"],
+    [data-theme="dark"],
+    [data-bs-theme="dark"],
+    [data-mode="dark"],
+    .dark,
+    .dark-mode,
+    .theme-dark
+) .panel-ventas .btn-pdf,
+.panel-ventas:is(
+    [data-bg="dark"],
+    [data-theme="dark"],
+    [data-bs-theme="dark"],
+    [data-mode="dark"],
+    .dark,
+    .dark-mode,
+    .theme-dark
+) .btn-pdf {
+    background-color: #ef4444;
+    color: #ffffff;
+}
+
+:is(
+    [data-bg="dark"],
+    [data-theme="dark"],
+    [data-bs-theme="dark"],
+    [data-mode="dark"],
+    .dark,
+    .dark-mode,
+    .theme-dark
+) .panel-ventas .btn-pdf:hover,
+.panel-ventas:is(
+    [data-bg="dark"],
+    [data-theme="dark"],
+    [data-bs-theme="dark"],
+    [data-mode="dark"],
+    .dark,
+    .dark-mode,
+    .theme-dark
+) .btn-pdf:hover {
+    background-color: #dc2626;
+    color: #ffffff;
+}

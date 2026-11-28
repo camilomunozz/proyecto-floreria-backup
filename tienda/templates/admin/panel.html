@@ -9,49 +9,45 @@
 
 <div class="panel-ventas">
 
+    <div class="top">
+        <h1>Panel de ventas</h1>
 
+        <div class="acciones-panel">
+            <div class="filtros">
+                {% for valor, texto in opciones %}
+                    <a class="chip {% if valor == rango %}on{% endif %}"
+                       href="?dias={{ valor }}{% if ocasion_sel %}&ocasion={{ ocasion_sel|urlencode }}{% endif %}">
+                        {{ texto }}
+                    </a>
+                {% endfor %}
+            </div>
 
-<div class="top">
-    <h1>Panel de ventas</h1>
-
-    <div class="acciones-panel">
-
-        <div class="filtros">
-            {% for valor, texto in opciones %}
-                <a class="chip {% if valor == rango %}on{% endif %}"
-                   href="?dias={{ valor }}{% if ocasion_sel %}&ocasion={{ ocasion_sel|urlencode }}{% endif %}">
-                    {{ texto }}
-                </a>
-            {% endfor %}
+            <a
+                href="{% url 'exportar_reporte_pdf' %}?dias={{ rango }}{% if desde %}&desde={{ desde }}{% endif %}{% if hasta %}&hasta={{ hasta }}{% endif %}{% if ocasion_sel %}&ocasion={{ ocasion_sel|urlencode }}{% endif %}"
+                class="btn-pdf"
+            >
+                <i class="bi bi-file-earmark-pdf"></i>
+                Descargar reporte PDF
+            </a>
         </div>
-
-        <a
-    href="{% url 'exportar_reporte_pdf' %}?dias={{ rango }}{% if desde %}&desde={{ desde }}{% endif %}{% if hasta %}&hasta={{ hasta }}{% endif %}{% if ocasion_sel %}&ocasion={{ ocasion_sel|urlencode }}{% endif %}"
-    class="btn-pdf"
->
-    <i class="bi bi-file-earmark-pdf"></i>
-    Descargar reporte PDF
-</a>
-
     </div>
-</div>
 
-<form class="rango" method="get">
-    <span>Rango personalizado:</span>
+    <form class="rango" method="get">
+        <span>Rango personalizado:</span>
 
-    <input type="date" name="desde" value="{{ desde }}" required>
-    <input type="date" name="hasta" value="{{ hasta }}" required>
+        <input type="date" name="desde" value="{{ desde }}" required>
+        <input type="date" name="hasta" value="{{ hasta }}" required>
 
-    {% if ocasion_sel %}
-        <input type="hidden" name="ocasion" value="{{ ocasion_sel }}">
-    {% endif %}
+        {% if ocasion_sel %}
+            <input type="hidden" name="ocasion" value="{{ ocasion_sel }}">
+        {% endif %}
 
-    <button type="submit">Aplicar</button>
+        <button type="submit">Aplicar</button>
 
-    <span class="fecha-info">
-        Mostrando del {{ desde }} al {{ hasta }}
-    </span>
-</form>
+        <span class="fecha-info">
+            Mostrando del {{ desde }} al {{ hasta }}
+        </span>
+    </form>
 
     {% if pedidos == 0 %}
         <div class="vacio">
@@ -347,59 +343,75 @@
 
 <script>
 (function () {
-    function iniciar() {
-        const d = JSON.parse(document.getElementById("datos").textContent);
+    const d = JSON.parse(document.getElementById("datos").textContent);
+    const panel = document.querySelector(".panel-ventas");
+    let charts = [];
 
-        // ---- Colores: uno distinto por gráfico ----
-        const C = {
-            linea: "#2563eb",            // ingresos por día (línea)
-            lineaRelleno: "rgba(37, 99, 235, 0.15)",
-            pedidosDia: "#f59e0b",       // pedidos por día
-            semana: "#7c3aed",           // pedidos por día de la semana
-            productos: "#059669",        // productos (unidades)
-            productosIng: "#0891b2",     // productos (ingresos)
-            comunas: "#db2777",          // comunas (pedidos)
-            comunasIng: "#ea580c",       // comunas (ingresos)
-            carga: "#65a30d",            // entregas próximos 14 días
-            categoriasIng: "#dc2626",    // categorías (ingresos)
-            ocasionesIng: "#4f46e5"      // ocasiones (ingresos)
-        };
+    const C = {
+        linea: "#2563eb",
+        lineaRelleno: "rgba(37, 99, 235, 0.15)",
+        pedidosDia: "#f59e0b",
+        semana: "#7c3aed",
+        productos: "#059669",
+        productosIng: "#0891b2",
+        comunas: "#db2777",
+        comunasIng: "#ea580c",
+        carga: "#65a30d",
+        categoriasIng: "#dc2626",
+        ocasionesIng: "#4f46e5"
+    };
 
-        // Gráficos circulares: cada uno con su propia paleta
-        const ESTADOS = {
-            "Pendiente de preparación": "#f59e0b",
-            "En camino a destino": "#2563eb",
-            "Entregado": "#16a34a"
-        };
-        const PALETAS = {
-            categorias: ["#2563eb", "#f59e0b", "#10b981", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899", "#84cc16", "#f97316", "#6366f1"],
-            ocasiones:  ["#ec4899", "#8b5cf6", "#06b6d4", "#f97316", "#10b981", "#ef4444", "#2563eb", "#eab308", "#14b8a6", "#a855f7"],
-            tipos:      ["#f97316", "#10b981", "#2563eb", "#ec4899", "#8b5cf6", "#eab308"],
-            conversion: ["#16a34a", "#dc2626"]   // pagados / sin pagar
-        };
+    const ESTADOS = {
+        "Pendiente de preparación": "#f59e0b",
+        "En camino a destino": "#2563eb",
+        "Entregado": "#16a34a"
+    };
 
-        // ---- Tipografía y texto de los gráficos ----
-        const css = getComputedStyle(document.querySelector(".panel-ventas"));
+    const PALETAS = {
+        categorias: ["#2563eb", "#f59e0b", "#10b981", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899", "#84cc16", "#f97316", "#6366f1"],
+        ocasiones:  ["#ec4899", "#8b5cf6", "#06b6d4", "#f97316", "#10b981", "#ef4444", "#2563eb", "#eab308", "#14b8a6", "#a855f7"],
+        tipos:      ["#f97316", "#10b981", "#2563eb", "#ec4899", "#8b5cf6", "#eab308"],
+        conversion: ["#16a34a", "#dc2626"]
+    };
+
+    const fmt = n => new Intl.NumberFormat("es-CL").format(n);
+    const dinero = x => new Intl.NumberFormat("es-CL", {
+        style: "currency",
+        currency: "CLP",
+        maximumFractionDigits: 0
+    }).format(x);
+
+    Chart.defaults.plugins.tooltip.callbacks.label = c => {
+        const esDinero = (c.dataset.label || "").includes("Ingresos");
+        return `${c.dataset.label || c.label}: ${esDinero ? dinero(c.raw) : fmt(c.raw)}`;
+    };
+
+    function leerTema() {
+        const css = getComputedStyle(panel);
         const fuente = css.getPropertyValue("--fuente-cuerpo").trim() || '"Poppins", "Segoe UI", sans-serif';
+        const colorTexto = css.getPropertyValue("--chart-texto").trim() || "#1f2937";
+        const colorGrid = css.getPropertyValue("--chart-grid").trim() || "rgba(15, 23, 42, 0.08)";
+        const bordeDona = css.getPropertyValue("--chart-borde-dona").trim() || "#ffffff";
+
         Chart.defaults.font.family = fuente;
         Chart.defaults.font.size = 12;
-        Chart.defaults.color = "#1f2937";
+        Chart.defaults.color = colorTexto;
+        Chart.defaults.plugins.legend.labels.color = colorTexto;
         Chart.defaults.plugins.legend.labels.usePointStyle = true;
+        Chart.defaults.scale.grid.color = colorGrid;
+        Chart.defaults.scale.ticks.color = colorTexto;
 
-        const fmt = n => new Intl.NumberFormat("es-CL").format(n);
-        const dinero = x => new Intl.NumberFormat("es-CL", {
-            style: "currency",
-            currency: "CLP",
-            maximumFractionDigits: 0
-        }).format(x);
+        return { bordeDona };
+    }
 
-        Chart.defaults.plugins.tooltip.callbacks.label = c => {
-            const esDinero = (c.dataset.label || "").includes("Ingresos");
-            return `${c.dataset.label || c.label}: ${esDinero ? dinero(c.raw) : fmt(c.raw)}`;
-        };
+    function construirGraficos() {
+        charts.forEach(c => c.destroy());
+        charts = [];
 
-        const barra = (id, labels, label, data, color, extra = {}) =>
-            new Chart(document.getElementById(id), {
+        const { bordeDona } = leerTema();
+
+        const barra = (id, labels, label, data, color, extra = {}) => {
+            const inst = new Chart(document.getElementById(id), {
                 type: "bar",
                 data: {
                     labels,
@@ -412,13 +424,16 @@
                     ...extra
                 }
             });
+            charts.push(inst);
+            return inst;
+        };
 
-        const dona = (id, labels, label, data, colores) =>
-            new Chart(document.getElementById(id), {
+        const dona = (id, labels, label, data, colores) => {
+            const inst = new Chart(document.getElementById(id), {
                 type: "doughnut",
                 data: {
                     labels,
-                    datasets: [{ label, data, backgroundColor: colores, borderColor: "#fff", borderWidth: 2 }]
+                    datasets: [{ label, data, backgroundColor: colores, borderColor: bordeDona, borderWidth: 2 }]
                 },
                 options: {
                     responsive: true,
@@ -426,9 +441,11 @@
                     plugins: { legend: { position: "bottom" } }
                 }
             });
+            charts.push(inst);
+            return inst;
+        };
 
-        // Ingresos (línea) y pedidos (barras) por día
-        new Chart(document.getElementById("gDias"), {
+        const diasChart = new Chart(document.getElementById("gDias"), {
             type: "bar",
             data: {
                 labels: d.dias.labels,
@@ -471,6 +488,7 @@
                 }
             }
         });
+        charts.push(diasChart);
 
         barra("gSemana", d.semana.labels, "Pedidos", d.semana.pedidos, C.semana,
             { scales: { y: { ticks: { precision: 0 } } } });
@@ -503,7 +521,19 @@
         dona("gTipo", d.tipos.labels, "Unidades", d.tipos.unidades, PALETAS.tipos);
     }
 
-    // Espera a Poppins (máximo 1,5 s) antes de dibujar los gráficos
+    function iniciar() {
+        construirGraficos();
+
+        const observer = new MutationObserver(() => {
+            requestAnimationFrame(construirGraficos);
+        });
+        const config = { attributes: true, attributeFilter: ["class", "data-bg", "data-theme", "data-bs-theme", "data-mode"] };
+        observer.observe(document.documentElement, config);
+        if (document.body) {
+            observer.observe(document.body, config);
+        }
+    }
+
     const fuentes = Promise.all([
         document.fonts.load("400 13px Poppins"),
         document.fonts.load("600 13px Poppins")
@@ -515,4 +545,3 @@
 </script>
 
 {% endblock %}
-
