@@ -1,8 +1,13 @@
 
+
+import os
 import json
 import logging
+import random
 import re
 import unicodedata
+
+from decimal import Decimal, InvalidOperation
 
 from groq import (
     Groq,
@@ -12,294 +17,370 @@ from groq import (
     APIStatusError,
 )
 
-from django.conf import settings
 from django.http import JsonResponse
 from django.views.decorators.http import require_POST
 from django.views.decorators.csrf import csrf_protect
 from django.views.decorators.cache import never_cache
 
-from tienda.models import Producto
-
+from tienda.models import Producto, Categoria, Tipo, Ocasion
 from rapidfuzz import fuzz, process
 
 
 logger = logging.getLogger(__name__)
 
+MODELOS = [
+    {
+        "nombre": "openai/gpt-oss-20b",
+        "tokens": 800,
+        "extra": {"reasoning_effort": "low"},
+    },
+    {
+        "nombre": "openai/gpt-oss-120b",
+        "tokens": 800,
+        "extra": {"reasoning_effort": "low"},
+    },
+    {
+        "nombre" : "qwen/qwen3.8-27b",
+        "tokens" : 600,
+        "extra" : {},
+    }
+]
 
-# ==========================================================
-# NORMALIZACIÓN DE TEXTO
-# ==========================================================
+def consultar_modelo(cliente, instrucciones, mensaje):
+    """Prueba cada modelo en orden y pasa al siguiente si hay límite de solicitudes."""
+    ultimo_error = None
+
+    for modelo in MODELOS:
+        try:
+            return cliente.chat.completions.create(
+                model=modelo["nombre"],
+                messages=[
+                    {"role": "system", "content": instrucciones},
+                    {"role": "user", "content": mensaje},
+                ],
+                max_completion_tokens=modelo["tokens"],
+                **modelo["extra"],
+            )
+        except RateLimitError as e:
+            logger.warning("Límite alcanzado en %s: %s", modelo["nombre"], e)
+            ultimo_error = e
+
+    raise ultimo_error 
+
 
 def normalizar_texto(texto):
-    texto = str(texto or "").lower().strip()
-
-    texto = unicodedata.normalize("NFD", texto)
-
-    texto = "".join(
-        caracter
-        for caracter in texto
+    """Elimina tildes y convierte el texto a minúsculas."""
+    texto = unicodedata.normalize("NFD", texto.lower())
+    return "".join(
+        caracter for caracter in texto
         if unicodedata.category(caracter) != "Mn"
     )
 
-    texto = re.sub(r"[^a-z0-9\s]", " ", texto)
-    texto = re.sub(r"\s+", " ", texto)
 
-    return texto.strip()
+def buscar_coincidencias_inteligentes(
+    consulta,
+    opciones,
+    limite=3,
+    puntuacion_minima=75
+):
+    """Busca coincidencias aproximadas."""
 
-
-# ==========================================================
-# BÚSQUEDA INTELIGENTE DE PRODUCTOS
-# ==========================================================
-
-def buscar_coincidencias_inteligentes(consulta, nombres, limite=3):
-    consulta = normalizar_texto(consulta)
-
-    if not consulta or not nombres:
+    if not consulta or not opciones:
         return []
 
-    nombres_normalizados = [
-        normalizar_texto(nombre)
-        for nombre in nombres
-    ]
+    consulta = normalizar_texto(consulta)
+
+    opciones_normalizadas = {
+        normalizar_texto(opcion): opcion
+        for opcion in opciones
+        if opcion
+    }
 
     resultados = process.extract(
         consulta,
-        nombres_normalizados,
-        scorer=fuzz.WRatio,
+        list(opciones_normalizadas.keys()),
+        scorer=fuzz.ratio,
         limit=limite,
-        score_cutoff=75
+        score_cutoff=puntuacion_minima
     )
 
     return [
-        {
-            "nombre": nombres[indice],
-            "coincidencia": puntuacion
-        }
+        opciones_normalizadas[coincidencia]
         for coincidencia, puntuacion, indice in resultados
     ]
 
 
-# ==========================================================
-# EXTRACCIÓN DE PRESUPUESTO
-# ==========================================================
-
 def extraer_presupuesto(mensaje):
+    """Detecta presupuestos máximos, mínimos y exactos."""
+
     texto = normalizar_texto(mensaje)
 
     patrones = [
-        r"(?:exactamente|exacto|por)\s*\$?\s*([\d.,]+)",
-        r"(?:menos de|hasta|maximo)\s*\$?\s*([\d.,]+)",
-        r"(?:mas de|minimo)\s*\$?\s*([\d.,]+)",
+        (
+            "exacto",
+            r"(?:exactamente(?:\s+a)?|igual\s+a|por\s+un\s+valor\s+de)\s*\$?\s*([\d.,]+)"
+        ),
+        (
+            "minimo",
+            r"(?:mas\s+de|superior\s+a|sobre|desde|a\s+partir\s+de)\s*\$?\s*([\d.,]+)"
+        ),
+        (
+            "maximo",
+            r"(?:menos\s+de|inferior\s+a|bajo|hasta|como\s+maximo|maximo\s+de)\s*\$?\s*([\d.,]+)"
+        ),
+        (
+            "maximo",
+            r"\$\s*([\d.,]+)"
+        ),
     ]
 
-    for patron in patrones:
-        coincidencia = re.search(patron, texto)
+    for tipo, patron in patrones:
+        coincidencia = re.search(patron, texto, re.IGNORECASE)
 
         if coincidencia:
-            valor = coincidencia.group(1)
-            valor = valor.replace(".", "").replace(",", "")
+            monto = re.sub(r"\D", "", coincidencia.group(1))
 
-            try:
-                return int(valor)
-            except ValueError:
-                return None
+            if monto:
+                try:
+                    return tipo, Decimal(monto)
+                except InvalidOperation:
+                    return None, None
 
-    coincidencia = re.search(r"\$?\s*(\d{4,})", texto)
+    return None, None
 
-    if coincidencia:
-        try:
-            return int(coincidencia.group(1))
-        except ValueError:
-            return None
-
-    return None
-
-
-# ==========================================================
-# EXTRACCIÓN DE FILTROS
-# ==========================================================
 
 def obtener_filtros(mensaje):
+    """
+    Detecta características, categorías, tipos y ocasiones
+    tolerando diferencias de escritura y singular/plural.
+    """
+
     texto = normalizar_texto(mensaje)
+    palabras_consulta = re.findall(r"\b[a-z]{4,}\b", texto)
 
-    presupuesto = extraer_presupuesto(mensaje)
-
-    tipo_presupuesto = None
-
-    if any(p in texto for p in ["exactamente", "exacto"]):
-        tipo_presupuesto = "exacto"
-
-    elif any(p in texto for p in ["menos de", "hasta", "maximo"]):
-        tipo_presupuesto = "maximo"
-
-    elif any(p in texto for p in ["mas de", "minimo"]):
-        tipo_presupuesto = "minimo"
-
-    return {
-        "presupuesto": presupuesto,
-        "tipo_presupuesto": tipo_presupuesto,
+    filtros = {
+        "palabras": [],
+        "categoria": [],
+        "tipo": [],
+        "ocasion": [],
     }
 
-
-# ==========================================================
-# OBTENER PRODUCTOS DISPONIBLES
-# ==========================================================
-
-def obtener_productos(mensaje="", request=None):
-    filtros = obtener_filtros(mensaje)
-
-    productos = (
-        Producto.objects
-        .filter(
-            disponible=True,
-            stock__gt=0
-        )
-        .select_related(
-            "tipo",
-            "categoria",
-            "ocasion"
-        )
-    )
-
-    presupuesto = filtros["presupuesto"]
-    tipo_presupuesto = filtros["tipo_presupuesto"]
-
-    if presupuesto is not None:
-
-        if tipo_presupuesto == "exacto":
-            productos = productos.filter(
-                precio=presupuesto
-            )
-
-        elif tipo_presupuesto == "maximo":
-            productos = productos.filter(
-                precio__lte=presupuesto
-            )
-
-        elif tipo_presupuesto == "minimo":
-            productos = productos.filter(
-                precio__gte=presupuesto
-            )
-
-    productos = productos.order_by("precio")[:30]
-
-    nombres = [
-        producto.nombre
-        for producto in productos
+    caracteristicas = [
+        "rojo", "blanco", "rosado", "amarillo",
+        "azul", "morado", "lila",
+        "tulipan", "rosa", "girasol",
+        "orquidea", "lirio",
     ]
 
-    coincidencias = buscar_coincidencias_inteligentes(
-        mensaje,
-        nombres
-    )
+    for palabra in palabras_consulta:
+        coincidencia = process.extractOne(
+            palabra,
+            caracteristicas,
+            scorer=fuzz.ratio,
+            score_cutoff=88
+        )
 
-    nombres_coincidentes = {
-        item["nombre"]
-        for item in coincidencias
+        if coincidencia:
+            caracteristica = coincidencia[0]
+
+            if caracteristica not in filtros["palabras"]:
+                filtros["palabras"].append(caracteristica)
+
+    modelos = {
+        "categoria": Categoria,
+        "tipo": Tipo,
+        "ocasion": Ocasion,
     }
 
-    tarjetas = []
+    for clave, modelo in modelos.items():
+
+        nombres = modelo.objects.values_list("nombre", flat=True)
+
+        for nombre in nombres:
+            nombre_normalizado = normalizar_texto(nombre)
+
+            palabras_nombre = re.findall(
+                r"\b[a-z]{4,}\b",
+                nombre_normalizado
+            )
+
+            for palabra in palabras_consulta:
+
+                coincidencia = process.extractOne(
+                    palabra,
+                    palabras_nombre,
+                    scorer=fuzz.ratio,
+                    score_cutoff=88
+                )
+
+                if coincidencia:
+                    if nombre not in filtros[clave]:
+                        filtros[clave].append(nombre)
+                    break
+
+    return filtros
+
+
+def obtener_productos(mensaje, request=None):
+    """
+    Busca productos reales aplicando coincidencias aproximadas
+    y los criterios detectados en el mensaje.
+    """
+
+    tipo_presupuesto, presupuesto = extraer_presupuesto(mensaje)
+    filtros = obtener_filtros(mensaje)
+
+    productos = Producto.objects.filter(
+        disponible=True,
+        stock__gt=0
+    ).select_related(
+        "tipo",
+        "categoria",
+        "ocasion"
+    )
+
+    # Presupuesto.
+    if presupuesto is not None:
+
+        if tipo_presupuesto == "maximo":
+            productos = productos.filter(precio__lte=presupuesto)
+
+        elif tipo_presupuesto == "minimo":
+            productos = productos.filter(precio__gte=presupuesto)
+
+        elif tipo_presupuesto == "exacto":
+            productos = productos.filter(precio=presupuesto)
+
+    # Comparación aproximada entre palabras.
+    def coincide_texto(consulta, contenido):
+
+        consulta = normalizar_texto(consulta)
+        contenido = normalizar_texto(contenido)
+
+        palabras = re.findall(r"\b[a-z]{3,}\b", consulta)
+        palabras_contenido = re.findall(
+            r"\b[a-z]{3,}\b",
+            contenido
+        )
+
+        return all(
+            any(
+                fuzz.ratio(palabra, palabra_producto) >= 88
+                for palabra_producto in palabras_contenido
+            )
+            for palabra in palabras
+        )
+
+    productos_filtrados = []
+
+    for producto in productos:
+
+        contenido = " ".join([
+            producto.nombre or "",
+            producto.descripcion or "",
+            producto.categoria.nombre if producto.categoria else "",
+            producto.tipo.nombre if producto.tipo else "",
+            producto.ocasion.nombre if producto.ocasion else "",
+        ])
+
+        coincide = True
+
+        # Características y colores.
+        for palabra in filtros["palabras"]:
+            if not coincide_texto(palabra, contenido):
+                coincide = False
+                break
+
+        # Categorías.
+        if coincide:
+            for categoria in filtros["categoria"]:
+                if not coincide_texto(categoria, contenido):
+                    coincide = False
+                    break
+
+        # Tipos.
+        if coincide:
+            for tipo in filtros["tipo"]:
+                if not coincide_texto(tipo, contenido):
+                    coincide = False
+                    break
+
+        # Ocasiones.
+        if coincide:
+            for ocasion in filtros["ocasion"]:
+                if not coincide_texto(ocasion, contenido):
+                    coincide = False
+                    break
+
+        if coincide:
+            productos_filtrados.append(producto)
+
+    sin_filtros = presupuesto is None and not any(filtros.values())
+
+    if sin_filtros:
+        productos = random.sample(productos_filtrados, k=min(1, len(productos_filtrados)))
+    else:
+        productos = sorted(
+            productos_filtrados,
+            key=lambda producto: producto.precio
+        )[:3]
+
     catalogo = []
+    tarjetas = []
 
     for producto in productos:
 
         imagen_url = None
 
-        try:
-            if producto.imagen:
-                imagen_url = producto.imagen.url
+        if producto.imagen:
+            imagen_url = producto.imagen.url
 
-                if request:
-                    imagen_url = request.build_absolute_uri(
-                        imagen_url
-                    )
+            if request:
+                imagen_url = request.build_absolute_uri(imagen_url)
 
-        except Exception:
-            logger.warning(
-                "No se pudo obtener la imagen del producto %s",
-                producto.pk
-            )
+        descripcion = producto.descripcion or ""
 
-        datos_producto = {
-            "id": producto.pk,
+        catalogo.append({
             "nombre": producto.nombre,
             "precio": str(producto.precio),
-            "descripcion": producto.descripcion or "",
+            "descripcion": descripcion,
+            "tipo": producto.tipo.nombre if producto.tipo else None,
             "categoria": (
-                str(producto.categoria)
+                producto.categoria.nombre
                 if producto.categoria else None
             ),
-            "tipo": (
-                str(producto.tipo)
-                if producto.tipo else None
-            ),
             "ocasion": (
-                str(producto.ocasion)
+                producto.ocasion.nombre
                 if producto.ocasion else None
             ),
+        })
+
+        tarjetas.append({
+            "id": producto.id,
+            "nombre": producto.nombre,
+            "precio": str(producto.precio),
+            "descripcion": descripcion[:140],
             "imagen": imagen_url,
-        }
+        })
 
-        catalogo.append(datos_producto)
+    return catalogo, tarjetas, filtros, tipo_presupuesto, presupuesto
 
-        # Priorizar productos relacionados con la consulta.
-        if (
-            nombres_coincidentes
-            and producto.nombre not in nombres_coincidentes
-        ):
-            continue
-
-        tarjetas.append(datos_producto)
-
-    # Si no existen coincidencias, mostrar productos disponibles.
-    if not tarjetas:
-        tarjetas = catalogo[:3]
-
-    return {
-        "catalogo": catalogo,
-        "tarjetas": tarjetas[:3],
-        "filtros": filtros,
-        "presupuesto": presupuesto,
-    }
-
-
-# ==========================================================
-# ENDPOINT DEL CHATBOT
-# ==========================================================
 
 @require_POST
 @csrf_protect
 @never_cache
 def chat(request):
-    
-    logger.warning(
-    "CHATBOT USUARIO EJECUTADO | Usuario autenticado: %s | Ruta: %s",
-    request.user.is_authenticated,
-    request.path
-)
 
     try:
+        data = json.loads(request.body)
 
-        # --------------------------------------------------
-        # VALIDAR JSON
-        # --------------------------------------------------
-
-        try:
-            datos = json.loads(request.body)
-
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        if not isinstance(data, dict):
             return JsonResponse(
-                {"error": "El mensaje enviado no tiene un formato válido."},
+                {"error": "La solicitud debe contener un objeto JSON."},
                 status=400
             )
 
-        if not isinstance(datos, dict):
-            return JsonResponse(
-                {"error": "El formato del mensaje no es válido."},
-                status=400
-            )
-
-        mensaje = datos.get("mensaje", "")
+        mensaje = data.get("mensaje", "")
 
         if not isinstance(mensaje, str):
             return JsonResponse(
@@ -311,7 +392,7 @@ def chat(request):
 
         if not mensaje:
             return JsonResponse(
-                {"error": "Escribe un mensaje para continuar."},
+                {"error": "Debes escribir un mensaje."},
                 status=400
             )
 
@@ -321,179 +402,192 @@ def chat(request):
                 status=400
             )
 
-        # --------------------------------------------------
-        # VALIDAR API KEY
-        # --------------------------------------------------
-
-        api_key = settings.GROQ_API_KEY
+        api_key = os.environ.get("GROQ_API_KEY")
 
         if not api_key:
-            logger.error(
-                "No se encontró GROQ_API_KEY en la configuración."
-            )
+            logger.error("GROQ_API_KEY no está configurada.")
 
             return JsonResponse(
-                {"error": "El servicio de atención no está configurado."},
+                {
+                    "error": "El servicio de recomendaciones no está configurado."
+                },
                 status=503
             )
 
-        # --------------------------------------------------
-        # OBTENER PRODUCTOS
-        # --------------------------------------------------
-
-        resultado = obtener_productos(
-            mensaje,
-            request
+        (
+            catalogo,
+            tarjetas,
+            filtros,
+            tipo_presupuesto,
+            presupuesto
+        ) = obtener_productos(
+            mensaje=mensaje,
+            request=request
         )
 
-        catalogo = resultado["catalogo"]
-        tarjetas = resultado["tarjetas"]
-        filtros = resultado["filtros"]
+        if catalogo:
 
-        # --------------------------------------------------
-        # INSTRUCCIONES DEL CHATBOT
-        # --------------------------------------------------
+            productos_json = json.dumps(
+                catalogo,
+                ensure_ascii=False,
+                indent=2
+            )
 
-        instrucciones = f"""
-Eres el asistente virtual de FlowerView, una tienda online
-especializada en arreglos florales.
+            informacion_catalogo = f"""
+PRODUCTOS REALES ENCONTRADOS:
 
-Tu función es ayudar a los clientes a encontrar productos
-y resolver dudas relacionadas con la tienda.
+{productos_json}
 
-REGLAS OBLIGATORIAS:
-
-1. Responde siempre en español.
-2. Utiliza un tono amable, profesional y natural.
-3. Responde de forma breve, con un máximo aproximado de 80 palabras.
-4. No inventes productos, precios, descuentos ni promociones.
-5. Utiliza exclusivamente la información del catálogo proporcionado.
-6. Los precios están expresados en pesos chilenos (CLP).
-7. Si no encuentras un producto adecuado, dilo claramente.
-8. No inventes disponibilidad ni cantidades de stock.
-9. No solicites información bancaria ni contraseñas.
-10. La tienda permite compras online y retiro en tienda.
-11. No prometas despacho a domicilio.
-12. No afirmes que has agregado un producto al carrito.
-13. Si el cliente pregunta por un producto, menciona su nombre
-    y precio cuando estén disponibles.
-14. No muestres información técnica ni detalles internos del sistema.
-
-CATÁLOGO DISPONIBLE:
-
-{json.dumps(catalogo, ensure_ascii=False, indent=2)}
-
-PRODUCTOS DESTACADOS PARA ESTA CONSULTA:
-
-{json.dumps(tarjetas, ensure_ascii=False, indent=2)}
-
-FILTROS DETECTADOS:
-
-{json.dumps(filtros, ensure_ascii=False, indent=2)}
-
-Recuerda: responde únicamente al cliente, de manera breve
-y utilizando la información disponible.
+Recomienda exclusivamente productos de esta lista.
 """
 
-        # --------------------------------------------------
-        # CONEXIÓN CON GROQ
-        # --------------------------------------------------
+        else:
+
+            informacion_catalogo = """
+NO SE ENCONTRARON PRODUCTOS QUE CUMPLAN LOS CRITERIOS.
+
+No inventes productos ni precios.
+Comunica amablemente que no encontramos coincidencias.
+Puedes preguntar si desea cambiar algún criterio.
+"""
+
+        instrucciones = f"""
+            Eres el asistente virtual de FlowerView,
+            una tienda especializada en arreglos florales.
+
+            REGLAS:
+            1. Lenguaje de comunicación con el usuario:
+                -Responder siempre en español.
+                -Utilizar tono amable y profesional.
+                -Respues breves y claras.
+            2. Reglas de negocio:
+                -Flowerview ofrece compra online y retiro en tienda.
+                -Flowerview no ofrece en el catalogo producos sin stock o marcados como 'no disponible'.
+            3. Recomendar prodcutos:
+                -Recomienda exclusivamente productos que existen en el catalogo.
+                -Al recomendar productos menciona en la respuesta su nombre, el precio mencionalo si es que el cliente solicito su valor.
+                -Al mencionar productos en el mensaje no modifiques los nombres o el precio, utilizalos tal cual aparecen en el catalogo.
+                -Si no hay coincidencias de ningún tipo, comunicalo con amabilidad y claridad.
+            4. Reglas de redacción de la respuesta:
+                -Los nombres de los productos deben de ir encapsulados con comillas dobles (EJ: "nombre_del_producto")
+                -Los precios de los productos deben de ir en formato de peso chileno, con simbolo peso, separador de miles y sin decimales. (EJ: si el valor del precio es '20000' tu devuelves '$20.000')
+            5. IMPORTENTE: SIEMPRE SEGUIR TODAS LAS REGLAS!!!
+
+            CRITERIOS DETECTADOS:
+
+            Características: {filtros["palabras"]}
+            Categorías: {filtros["categoria"]}
+            Tipos: {filtros["tipo"]}
+            Ocasiones: {filtros["ocasion"]}
+            Presupuesto: {tipo_presupuesto} - {presupuesto}
+
+            {informacion_catalogo}
+        """
 
         cliente = Groq(
             api_key=api_key,
             timeout=30.0,
-            max_retries=1
+            max_retries=0
         )
 
-        respuesta = cliente.chat.completions.create(
-            model="openai/gpt-oss-20b",
-            messages=[
-                {
-                    "role": "system",
-                    "content": instrucciones
-                },
-                {
-                    "role": "user",
-                    "content": mensaje
-                }
-            ],
-            max_completion_tokens=300
-        )
+        respuesta = consultar_modelo(cliente, instrucciones, mensaje)
 
         texto_respuesta = respuesta.choices[0].message.content
 
-        if not texto_respuesta:
-            raise ValueError(
-                "Groq devolvió una respuesta vacía."
+        if not texto_respuesta or not texto_respuesta.strip():
+
+            logger.warning("Groq devolvió una respuesta vacía.")
+
+            return JsonResponse(
+                {
+                    "error": "No recibimos una respuesta. Inténtalo nuevamente."
+                },
+                status=502
             )
 
-        # --------------------------------------------------
-        # RESPUESTA AL FRONTEND
-        # --------------------------------------------------
+        texto_normalizado = normalizar_texto(texto_respuesta)
+        tarjetas = [
+            t for t in tarjetas
+            if normalizar_texto(t["nombre"]) in texto_normalizado
+        ]
 
         return JsonResponse({
             "respuesta": texto_respuesta.strip(),
-            "productos": tarjetas,
+            "productos": tarjetas
         })
 
-    # ======================================================
-    # MANEJO DE ERRORES
-    # ======================================================
+    except json.JSONDecodeError:
+
+        return JsonResponse(
+            {"error": "La solicitud no contiene JSON válido."},
+            status=400
+        )
 
     except APITimeoutError:
 
-        logger.exception("Tiempo de espera agotado en Groq.")
+        logger.warning("Tiempo de espera agotado al consultar Groq.")
 
         return JsonResponse(
-            {"error": "El asistente está tardando demasiado. Inténtalo nuevamente."},
+            {
+                "error": "El asistente está tardando demasiado. Inténtalo nuevamente."
+            },
             status=504
         )
 
     except APIConnectionError:
 
-        logger.exception("Error de conexión con Groq.")
+        logger.exception("No se pudo establecer conexión con Groq.")
 
         return JsonResponse(
-            {"error": "No se pudo conectar con el asistente."},
+            {
+                "error": "No pudimos conectar con el asistente. Inténtalo nuevamente."
+            },
             status=503
         )
 
-    except RateLimitError:
+    except RateLimitError as e:
 
-        logger.exception("Límite de solicitudes de Groq alcanzado.")
+        logger.warning("Todos los modelos alcanzaron su límite: %s", e)
+
+        # Tiempo de espera sugerido por Groq, acotado entre 5 y 60 s
+        espera = 15
+        try:
+            espera = int(float(e.response.headers.get("retry-after", 15)))
+        except Exception:
+            pass
+        espera = max(5, min(espera, 60))
 
         return JsonResponse(
-            {"error": "El asistente está ocupado. Inténtalo nuevamente en unos momentos."},
+            {
+                "error": "Estoy recibiendo muchas consultas. Espera unos segundos e inténtalo de nuevo. 🌷",
+                "retry_after": espera,
+            },
             status=429
         )
 
-    except APIStatusError:
+    except APIStatusError as e:
 
-        logger.exception("Groq devolvió un error de API.")
+        logger.error(
+            "Groq error HTTP %s: %s",
+            e.status_code,
+            getattr(e, "body", None) or e.response.text
+        )
 
         return JsonResponse(
-            {"error": "El servicio de asistencia no está disponible temporalmente."},
+            {"error": "El servicio de recomendaciones presentó un problema."},
             status=502
         )
 
     except Exception as e:
 
         logger.exception(
-            "ERROR REAL DEL CHATBOT: %s",
+            "Error inesperado en el chatbot: %s",
             type(e).__name__
         )
 
-        if settings.DEBUG:
-            return JsonResponse(
-                {
-                    "error": str(e),
-                    "tipo": type(e).__name__,
-                },
-                status=500
-            )
-
         return JsonResponse(
-            {"error": "No pudimos procesar tu mensaje. Inténtalo nuevamente."},
-            status=500
+            {
+                "error": "No pudimos procesar tu mensaje. Inténtalo nuevamente."
+            },
+            status=502
         )
-
