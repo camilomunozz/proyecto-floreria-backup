@@ -31,6 +31,25 @@ document.addEventListener("DOMContentLoaded", () => {
 
     let cooldownTimer = null;
 
+    const STORAGE_KEY = "flowerview_chat_v1";
+    const MAX_HISTORY = 6;         
+
+    let state = { messages: [], name: "", recommended: [], open: false };
+
+    try {
+        const saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY));
+        if (saved && Array.isArray(saved.messages)) state = { ...state, ...saved };
+    } catch (e) {}
+
+    function saveState() {
+        try { sessionStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+    }
+
+    function detectName(text) {
+        const m = text.match(/(?:me llamo|mi nombre es)\s+([A-Za-zÁÉÍÓÚáéíóúÑñ]{2,20})/i);
+        return m ? m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase() : "";
+    }
+
     function startCooldown(seconds) {
         const originalPlaceholder = chatInput.placeholder;
         let remaining = seconds;
@@ -62,6 +81,8 @@ document.addEventListener("DOMContentLoaded", () => {
     // =========================================
 
     function openChat() {
+        state.open = true;
+        saveState();
         chatWindow.hidden = false;
         chatWindow.classList.add("active");
         toggleButton.setAttribute("aria-expanded", "true");
@@ -70,6 +91,8 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     function closeChat() {
+        state.open = false;
+        saveState();
         chatWindow.hidden = true;
         chatWindow.classList.remove("active");
         toggleButton.setAttribute("aria-expanded", "false");
@@ -395,6 +418,14 @@ document.addEventListener("DOMContentLoaded", () => {
         showTypingIndicator();
 
         try {
+            const historial = state.messages.slice(-MAX_HISTORY).map(m => ({
+                role: m.role === "bot" ? "assistant" : "user",
+                content: m.text
+            }));
+
+            const detected = detectName(message);
+            if (detected) { state.name = detected; saveState(); }
+
             const response = await fetch(API_URL, {
                 method: "POST",
                 headers: {
@@ -403,7 +434,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 },
                 credentials: "same-origin",
                 body: JSON.stringify({
-                    mensaje: message
+                    mensaje: message,
+                    historial: historial,
+                    nombre: state.name,
+                    recomendados: state.recommended
                 })
             });
 
@@ -429,6 +463,20 @@ document.addEventListener("DOMContentLoaded", () => {
             }
 
             showProducts(data.productos);
+
+            state.messages.push({ role: "user", text: message });
+            state.messages.push({
+                role: "bot",
+                text: data.respuesta || "",
+                products: data.productos || []
+            });
+
+            (data.productos || []).forEach(p => {
+                if (p.id && !state.recommended.includes(p.id)) state.recommended.push(p.id);
+            });
+
+            state.messages = state.messages.slice(-40);   // tope para no crecer sin límite
+            saveState();
 
         } catch (error) {
             console.error("Error en el chatbot:", error);
@@ -473,5 +521,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
         sendMessage(message);
     });
+
+
+    // Restaurar conversación
+    state.messages.forEach(m => {
+        if (m.role === "user") {
+            addMessage(m.text, "chatbot-message-user");
+        } else {
+            addBotMessage(m.text, m.products || []);
+            showProducts(m.products || []);
+        }
+    });
+    if (state.open) openChat();
 
 });

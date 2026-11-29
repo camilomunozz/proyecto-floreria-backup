@@ -46,23 +46,19 @@ MODELOS = [
     }
 ]
 
-def consultar_modelo(cliente, instrucciones, mensaje):
-    """Prueba cada modelo en orden y pasa al siguiente si hay límite de solicitudes."""
+def consultar_modelo(cliente, mensajes):
     ultimo_error = None
 
     for modelo in MODELOS:
         try:
             return cliente.chat.completions.create(
                 model=modelo["nombre"],
-                messages=[
-                    {"role": "system", "content": instrucciones},
-                    {"role": "user", "content": mensaje},
-                ],
+                messages=mensajes,
                 max_completion_tokens=modelo["tokens"],
                 **modelo["extra"],
             )
-        except RateLimitError as e:
-            logger.warning("Límite alcanzado en %s: %s", modelo["nombre"], e)
+        except (RateLimitError, APIStatusError) as e:
+            logger.warning("Falló %s: %s", modelo["nombre"], getattr(e, "body", None) or e)
             ultimo_error = e
 
     raise ultimo_error 
@@ -221,11 +217,7 @@ def obtener_filtros(mensaje):
     return filtros
 
 
-def obtener_productos(mensaje, request=None):
-    """
-    Busca productos reales aplicando coincidencias aproximadas
-    y los criterios detectados en el mensaje.
-    """
+def obtener_productos(mensaje, request=None, recomendados=()):
 
     tipo_presupuesto, presupuesto = extraer_presupuesto(mensaje)
     filtros = obtener_filtros(mensaje)
@@ -318,11 +310,15 @@ def obtener_productos(mensaje, request=None):
     sin_filtros = presupuesto is None and not any(filtros.values())
 
     if sin_filtros:
-        productos = random.sample(productos_filtrados, k=min(1, len(productos_filtrados)))
+        # Al azar, pero priorizando productos que aún no se han mostrado
+        nuevos = [p for p in productos_filtrados if p.pk not in recomendados]
+        base = nuevos or productos_filtrados
+        productos = random.sample(base, k=min(1, len(base)))
     else:
+        # Los ya recomendados quedan al final, no se excluyen
         productos = sorted(
             productos_filtrados,
-            key=lambda producto: producto.precio
+            key=lambda p: (p.pk in recomendados, p.precio)
         )[:3]
 
     catalogo = []
@@ -414,15 +410,33 @@ def chat(request):
                 status=503
             )
 
-        (
-            catalogo,
-            tarjetas,
-            filtros,
-            tipo_presupuesto,
-            presupuesto
-        ) = obtener_productos(
-            mensaje=mensaje,
-            request=request
+        historial = []
+        for h in (data.get("historial") or [])[-6:]:
+            if (
+                isinstance(h, dict)
+                and h.get("role") in ("user", "assistant")
+                and isinstance(h.get("content"), str)
+            ):
+                historial.append({"role": h["role"], "content": h["content"][:500]})
+
+        # Nombre: solo letras, máximo 20 caracteres
+        nombre_cliente = re.sub(r"[^A-Za-zÁÉÍÓÚáéíóúÑñ]", "", str(data.get("nombre") or ""))[:20]
+
+        # Ids de productos ya recomendados
+        recomendados = [
+            r for r in (data.get("recomendados") or [])[:30]
+            if isinstance(r, int)
+        ]
+
+        nombres_recomendados = list(
+            Producto.objects.filter(pk__in=recomendados).values_list("nombre", flat=True)
+        )
+
+        
+        catalogo, tarjetas, filtros, tipo_presupuesto, presupuesto = obtener_productos(
+            mensaje,
+            request,
+            recomendados
         )
 
         if catalogo:
@@ -434,22 +448,30 @@ def chat(request):
             )
 
             informacion_catalogo = f"""
-PRODUCTOS REALES ENCONTRADOS:
-
-{productos_json}
-
-Recomienda exclusivamente productos de esta lista.
-"""
+            PRODUCTOS REALES ENCONTRADOS:
+            {productos_json}
+            Recomienda exclusivamente productos de esta lista.
+            """
 
         else:
 
             informacion_catalogo = """
-NO SE ENCONTRARON PRODUCTOS QUE CUMPLAN LOS CRITERIOS.
+            NO SE ENCONTRARON PRODUCTOS QUE CUMPLAN LOS CRITERIOS.
 
-No inventes productos ni precios.
-Comunica amablemente que no encontramos coincidencias.
-Puedes preguntar si desea cambiar algún criterio.
-"""
+            No inventes productos ni precios.
+            Comunica amablemente que no encontramos coincidencias.
+            Puedes preguntar si desea cambiar algún criterio.
+            """
+
+        contexto = ""
+        if nombre_cliente:
+            contexto += f"El cliente se llama {nombre_cliente}. Llámalo por su nombre de forma natural.\n"
+        if nombres_recomendados:
+            contexto += (
+                "Productos ya recomendados en esta conversación: "
+                + ", ".join(f'"{n}"' for n in nombres_recomendados)
+                + ". Si el cliente pide otras opciones, prefiere productos distintos a estos.\n"
+            )
 
         instrucciones = f"""
             Eres el asistente virtual de FlowerView,
@@ -473,6 +495,9 @@ Puedes preguntar si desea cambiar algún criterio.
                 -Los precios de los productos deben de ir en formato de peso chileno, con simbolo peso, separador de miles y sin decimales. (EJ: si el valor del precio es '20000' tu devuelves '$20.000')
             5. IMPORTENTE: SIEMPRE SEGUIR TODAS LAS REGLAS!!!
 
+            CONTEXTO DE LA CONVERSACIÓN:
+            {contexto}
+
             CRITERIOS DETECTADOS:
 
             Características: {filtros["palabras"]}
@@ -490,7 +515,13 @@ Puedes preguntar si desea cambiar algún criterio.
             max_retries=0
         )
 
-        respuesta = consultar_modelo(cliente, instrucciones, mensaje)
+        mensajes = (
+            [{"role": "system", "content": instrucciones}]
+            + historial
+            + [{"role": "user", "content": mensaje}]
+        )
+
+        respuesta = consultar_modelo(cliente, mensajes)
 
         texto_respuesta = respuesta.choices[0].message.content
 
