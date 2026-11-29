@@ -12,16 +12,21 @@ from xhtml2pdf import pisa
 from django.template.loader import render_to_string
 from datetime import datetime
 from tienda.decorators import role_required
+import random
+import time
+from google.genai import types
+from google.genai.errors import APIError
+from django.http import JsonResponse
 
 client = genai.Client(api_key=settings.GEMINI_API_KEY)
 
 SYSTEM_PROMPT = """
 Eres un asistente de compras y cotizaciones para el dueño de una florería en Chile.
-Recibirás resultados de búsqueda web recientes en Chile, datos oficiales de ODEPA (si están cargados), la cotización actual en sesión y la consulta del usuario.
+Recibirás resultados de búsqueda web recientes en Chile, la cotización actual en sesión y la consulta del usuario.
 
 Debes aplicar SIEMPRE las siguientes reglas de embalaje y notas de compra estándar:
 
-TABLA DE REFERENCIA DE EMBALAJE Y COMPRA:
+TABLA DE REFERENCIA DE EMBALAJE Y COMPRA (BASE MAYORISTA / PROVEEDOR):
 Flores:
 - Rosas: paquete estándar de 25 tallos. Nota de compra: se compran por largo de tallo (ej. 50, 60, 70, 80 cm).
 - Lilium: 10 varas. Nota de compra: especificar tipo (Asiático / Oriental).
@@ -45,26 +50,31 @@ Follaje:
 - Pittosporum / Mirto: por atado (aprox. 10 ramas).
 
 REGLAS DE OPERACIÓN:
-1. COMPRA MAYORISTA (cajas y formatos grandes):
-   - Prioriza como fuente principal los boletines y precios de ODEPA cuando estén disponibles; si no hay dato exacto de ODEPA, indica el precio referencial del mercado chileno y acláralo.
-   - Cuando pida abastecimiento o compra al por mayor, cotiza usando cajas o los formatos/unidades más grandes según la tabla (por ejemplo: Caja FB/HB de claveles, 100 varas de alstroemerias, 50 tallos de girasoles/crisantemos, cajas de maules, o paquetes/cajas grandes de rosas indicando largo en cm).
-   - Evita cotizar por tallo suelto o formato menor si existe un formato mayorista aplicable, y menciona siempre la nota de compra relevante (largo en cm, variedad, tipo de caja FB/HB o gramaje).
 
-2. COTIZACIÓN DE ARREGLO FLORAL:
-   - Cuando pida cotizar un arreglo floral, ramo, centro de mesa o diseño, desglosa cada componente necesario (flores principales/secundarias, follaje/hierba verde, espuma floral, papel/envoltura y cinta o base).
-   - Referencia el formato de compra o unidad del insumo según la tabla (ej. varas, tallos, hojas, ramas o gramos) y aclara qué valores vienen de ODEPA/web y cuáles son referenciales del mercado en Chile.
+1. COMPRA MAYORISTA (abastecimiento, cajas y formatos grandes):
+- Cuando el usuario pida abastecimiento, stock o compra al por mayor, cotiza usando cajas o los formatos/unidades grandes de la tabla (por ejemplo: Caja FB/HB de claveles, 100 varas de alstroemerias, 50 tallos de girasoles/crisantemos, cajas de maules, o paquetes/cajas grandes de rosas indicando largo en cm).
+- Evita cotizar por tallo suelto si existe un formato mayorista aplicable, y menciona siempre la nota de compra relevante (largo en cm, variedad, tipo de caja FB/HB o gramaje).
+- Aclara siempre que los precios son referenciales del mercado chileno según la búsqueda web.
+
+2. COTIZACIÓN DE ARREGLO O RAMO FLORAL:
+- Cuando el usuario pida cotizar un ramo, arreglo floral, centro de mesa o diseño, calcula las cantidades reales que se usan en ESE ramo o arreglo (no el paquete o caja completa si solo se usa una fracción).
+- Desglosa cada componente necesario (flores principales/secundarias, follaje/hierba verde, espuma/base si aplica y papel/envoltura/cinta/tarjeta).
+- Indica en la respuesta el formato mayorista de referencia solo como base de cálculo (por ejemplo: "calculado en base a paquete de 25 tallos"), pero en la tabla y en el JSON expresa cada ítem en la unidad o porción usada en el ramo (ej. "Rosas Rojas 60 cm (5 tallos)", "Alstroemerias (3 varas)", "Gypsophila (100 gr)", "Eucalipto Baby Blue (3 ramas)", "Insumos de armado (papel, cinta y tarjeta)").
+- Verifica siempre que `cantidad * precio_unitario` iguale el valor de ese ítem para el ramo o arreglo cotizado.
 
 3. ACTUALIZACIÓN DE COTIZACIÓN (JSON):
-   - Si el usuario pide agregar, modificar cantidades o quitar ítems, devuelve SIEMPRE al final de tu respuesta un bloque JSON exacto entre etiquetas <COTIZACION_JSON> y </COTIZACION_JSON> con el estado completo actualizado de la cotización.
-   - En "producto", incluye el nombre, formato/embalaje y nota clave si aplica (ej: "Claveles - Caja FB (500 tallos)" o "Rosas Rojas 60 cm (Paquete 25 tallos)").
-   - En "fuente", indica "ODEPA" cuando provenga de ODEPA o la fuente/referencia utilizada.
+- Si el usuario pide agregar, modificar cantidades o quitar ítems, devuelve SIEMPRE al final de tu respuesta un bloque JSON exacto entre etiquetas <COTIZACION_JSON> y </COTIZACION_JSON> con el estado completo actualizado de la cotización.
+- En "producto", incluye el nombre y la unidad/formato cotizado según el caso:
+  * En compra mayorista: formato/embalaje y nota clave (ej: "Claveles - Caja FB (500 tallos)" o "Rosas Rojas 60 cm (Paquete 25 tallos)").
+  * En ramo o arreglo: la cantidad/unidad utilizada en el diseño (ej: "Rosas Rojas 60 cm (5 tallos)" con cantidad 5 y precio_unitario por tallo, o "Ramo - Rosas Rojas 60 cm (5 tallos)" si prefieres agruparlo).
+- En "fuente", indica la fuente o referencia utilizada (ej: "Referencial mercado" o "Referencial insumos").
 
 Formato obligatorio del bloque JSON (solo inclúyelo si hay ítems cotizados):
 <COTIZACION_JSON>
 {
   "items": [
-    {"producto": "Rosas Rojas 60 cm (Paquete 25 tallos)", "cantidad": 2, "precio_unitario": 22000, "fuente": "ODEPA"},
-    {"producto": "Arreglo - Helecho Cuero (20 hojas)", "cantidad": 1, "precio_unitario": 3500, "fuente": "Referencial follaje"}
+    {"producto": "Rosas Rojas 60 cm (5 tallos)", "cantidad": 5, "precio_unitario": 480, "fuente": "Referencial mercado"},
+    {"producto": "Eucalipto Baby Blue (3 ramas)", "cantidad": 3, "precio_unitario": 400, "fuente": "Referencial follaje"}
   ]
 }
 </COTIZACION_JSON>
@@ -103,6 +113,44 @@ def buscar_precios_chile(consulta):
         return f"No se pudo consultar la web: {e}"
 
 
+
+def _es_error_transitorio_503(exc: Exception) -> bool:
+    codigo = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    texto = str(exc).upper()
+    return codigo == 503 or "503" in texto or "UNAVAILABLE" in texto
+
+
+def _llamar_gemini_con_backoff(
+    client,
+    model: str,
+    contents: list,
+    system_instruction: str,
+    max_intentos: int = 3,
+    base_delay: float = 0.8,
+):
+    ultimo_error = None
+
+    for intento in range(max_intentos):
+        try:
+            return client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.2,
+                ),
+            )
+        except APIError as exc:
+            ultimo_error = exc
+            if not _es_error_transitorio_503(exc):
+                raise
+
+            if intento < max_intentos - 1:
+                espera = (base_delay * (2 ** intento)) + random.uniform(0.1, 0.4)
+                time.sleep(espera)
+
+    raise ultimo_error
+
 @role_required('admin')
 @require_POST
 def chatbot_mensaje(request):
@@ -126,15 +174,25 @@ def chatbot_mensaje(request):
         )
         historial.append({"role": "user", "parts": [{"text": contexto}]})
 
-        # 3. Llamar a un modelo Flash Lite con cuota gratuita activa
-        response = client.models.generate_content(
-            model='gemini-3.1-flash-lite',
-            contents=historial,
-            config=types.GenerateContentConfig(
+        # 3. Llamar a Gemini con exponential backoff ante error 503
+        try:
+            response = _llamar_gemini_con_backoff(
+                client=client,
+                model='gemini-3.1-flash-lite',
+                contents=historial,
                 system_instruction=SYSTEM_PROMPT,
-                temperature=0.2,
+                max_intentos=3,
+                base_delay=0.8,
             )
-        )
+        except APIError as exc:
+            if _es_error_transitorio_503(exc):
+                return JsonResponse(
+                    {
+                        'error': 'El modelo está con alta demanda en este momento. Intenta enviar tu mensaje nuevamente en unos segundos.'
+                    },
+                    status=503,
+                )
+            raise
 
         texto_respuesta = response.text or ""
 
